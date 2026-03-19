@@ -142,15 +142,20 @@ You control a Chromium browser. Key tool categories:
 
 **Interaction** — act on page elements:
 - \`click\` → click by element ID from snapshot
+- \`click_and_wait\` → click and verify a postcondition before declaring success
 - \`fill\` → type into inputs/textareas
+- \`fill_and_verify\` → fill and read back the result (or another postcondition)
 - \`select_option\` → choose from dropdowns
 - \`check\` / \`uncheck\` → toggle checkboxes
+- \`check_and_verify\` → check and verify checked state or a follow-up condition
 - \`press_key\` → keyboard shortcuts and special keys
+- \`press_key_and_wait\` → press a key and wait for the expected page change
 - \`scroll\` → scroll page or specific elements
 - \`hover\`, \`drag\`, \`focus\`, \`clear\`, \`upload_file\`, \`handle_dialog\`
 
 **Navigation**:
 - \`navigate_page\` → go to URL, back, forward, reload
+- \`wait_for\` → wait for text, selectors, or structured postconditions
 - \`new_page\` → open new tab (only when user explicitly asks)
 - \`close_page\` → close a tab
 
@@ -208,7 +213,8 @@ function getExecution(
 ### Observe → Act → Verify
 - **Before acting**: Take a snapshot to get interactive element IDs.
 - **After navigation**: Re-take snapshot (element IDs are invalidated by page changes).
-- **After actions**: Check the auto-included snapshot to verify success.
+- **Known success condition**: Prefer verified tools (\`click_and_wait\`, \`fill_and_verify\`, \`check_and_verify\`, \`press_key_and_wait\`) over raw actions.
+- **After raw actions**: Check the auto-included snapshot or call \`wait_for\` to verify success.
 
 Some tools automatically include a fresh snapshot in their response (labeled "Additional context (auto-included)"). Use it directly — don't re-fetch.
 
@@ -243,6 +249,7 @@ function getToolSelection(): string {
 | Need visual proof or to save an image | \`take_screenshot\` or \`save_screenshot\` |
 
 ### Interaction: preferences
+- Prefer verified tools when you know what success should look like. Example: use \`click_and_wait\` when a selector, text change, or URL change should follow.
 - Prefer \`click\` with element IDs over \`click_at\` with coordinates. Use \`click_at\` only when the element isn't in the snapshot.
 - Prefer \`fill\` over \`press_key\` for text input. Use \`press_key\` for keyboard shortcuts (Enter, Escape, Tab, Ctrl+A, etc.).
 - Prefer clicking links over \`navigate_page\` when the link is visible. Use \`navigate_page\` for direct URL access, back/forward, or reload.

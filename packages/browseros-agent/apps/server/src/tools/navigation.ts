@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { actionExpectSchema } from './action-expect'
 import { defineTool } from './framework'
 
 const pageParam = z.number().describe('Page ID (from list_pages)')
@@ -273,57 +274,84 @@ export const close_page = defineTool({
 export const wait_for = defineTool({
   name: 'wait_for',
   description:
-    'Wait for text or a CSS selector to appear on the page. Polls periodically up to a timeout.',
+    'Wait for a postcondition on the page. Supports legacy text/selector waits plus advanced verification expectations.',
   input: z.object({
     page: pageParam,
     text: z.string().optional().describe('Text to wait for on the page'),
     selector: z.string().optional().describe('CSS selector to wait for'),
+    expect: actionExpectSchema
+      .optional()
+      .describe('Advanced wait condition. When provided, text/selector are ignored.'),
     timeout: z
       .number()
       .default(10000)
-      .describe('Maximum wait time in milliseconds'),
+      .describe('Maximum wait time in milliseconds for legacy text/selector waits'),
   }),
   output: z.object({
     page: z.number(),
     found: z.boolean(),
     target: z.string(),
     timeout: z.number(),
+    matchedBy: z.string().optional(),
+    elapsedMs: z.number(),
+    finalUrl: z.string(),
+    finalTitle: z.string(),
+    observedValue: z.union([z.string(), z.boolean(), z.null()]).optional(),
   }),
   handler: async (args, ctx, response) => {
-    if (!args.text && !args.selector) {
-      response.error('Provide either text or selector to wait for.')
+    const timeout = args.timeout ?? 10000
+
+    if (!args.expect && !args.text && !args.selector) {
+      response.error('Provide either expect, text, or selector to wait for.')
       return
     }
 
-    const found = await ctx.browser.waitFor(args.page, {
-      text: args.text,
-      selector: args.selector,
-      timeout: args.timeout,
-    })
+    const expect =
+      args.expect ??
+      (args.text
+        ? {
+            kind: 'textAppears' as const,
+            text: args.text,
+            timeoutMs: timeout,
+          }
+        : {
+            kind: 'selectorAppears' as const,
+            selector: args.selector as string,
+            timeoutMs: timeout,
+          })
 
-    if (found) {
-      const target = args.text
-        ? `text "${args.text}"`
-        : `selector "${args.selector}"`
-      response.text(`Found ${target} on page.`)
+    const waitResult = await ctx.browser.waitFor(args.page, expect)
+
+    if (waitResult.matched) {
+      response.text(
+        `Satisfied wait condition: ${waitResult.matchedBy ?? waitResult.target}.`,
+      )
       response.data({
         page: args.page,
-        found,
-        target,
-        timeout: args.timeout,
+        found: true,
+        target: waitResult.target,
+        timeout: expect.timeoutMs ?? timeout,
+        matchedBy: waitResult.matchedBy,
+        elapsedMs: waitResult.elapsedMs,
+        finalUrl: waitResult.finalUrl,
+        finalTitle: waitResult.finalTitle,
+        observedValue: waitResult.observedValue,
       })
       response.includeSnapshot(args.page)
     } else {
-      const target = args.text
-        ? `text "${args.text}"`
-        : `selector "${args.selector}"`
       response.data({
         page: args.page,
-        found,
-        target,
-        timeout: args.timeout,
+        found: false,
+        target: waitResult.target,
+        timeout: expect.timeoutMs ?? timeout,
+        elapsedMs: waitResult.elapsedMs,
+        finalUrl: waitResult.finalUrl,
+        finalTitle: waitResult.finalTitle,
+        observedValue: waitResult.observedValue,
       })
-      response.error(`Timed out after ${args.timeout}ms waiting for ${target}.`)
+      response.error(
+        `Timed out after ${expect.timeoutMs ?? timeout}ms waiting for ${waitResult.target}.`,
+      )
     }
   },
 })

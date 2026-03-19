@@ -1,11 +1,14 @@
 import { ZodError, z } from 'zod'
+import { DEFAULT_PUBLIC_BROWSEROS_API } from './constants/defaultPublicBrowserOSApi'
 
 const EnvSchema = z.object({
   VITE_BROWSEROS_SERVER_PORT: z.coerce.number().optional(),
   VITE_PUBLIC_POSTHOG_KEY: z.string().optional(),
   VITE_PUBLIC_POSTHOG_HOST: z.string().optional(),
   VITE_PUBLIC_SENTRY_DSN: z.string().optional(),
-  VITE_PUBLIC_BROWSEROS_API: z.string().optional(),
+  VITE_PUBLIC_BROWSEROS_API: z
+    .string()
+    .default(DEFAULT_PUBLIC_BROWSEROS_API),
   VITE_PUBLIC_KIMI_LAUNCH: z.string().optional(),
   PROD: z.boolean(),
 })

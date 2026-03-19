@@ -460,11 +460,15 @@ describe('capability coverage', () => {
     const prompt = buildRegular()
     const interactionTools = [
       'click',
+      'click_and_wait',
       'fill',
+      'fill_and_verify',
       'select_option',
       'check',
+      'check_and_verify',
       'uncheck',
       'press_key',
+      'press_key_and_wait',
       'scroll',
       'hover',
       'drag',
@@ -574,6 +578,7 @@ describe('tool selection', () => {
 
   it('includes interaction preferences', () => {
     const prompt = buildRegular()
+    expect(prompt).toContain('Prefer verified tools when you know what success')
     expect(prompt).toContain('Prefer `click` with element IDs over `click_at`')
     expect(prompt).toContain('Prefer `fill` over `press_key` for text input')
     expect(prompt).toContain('Prefer clicking links over `navigate_page`')
@@ -1007,7 +1012,8 @@ describe('execution section', () => {
     expect(prompt).toContain('Observe → Act → Verify')
     expect(prompt).toContain('Before acting')
     expect(prompt).toContain('After navigation')
-    expect(prompt).toContain('After actions')
+    expect(prompt).toContain('Known success condition')
+    expect(prompt).toContain('After raw actions')
   })
 
   it('includes obstacle handling', () => {

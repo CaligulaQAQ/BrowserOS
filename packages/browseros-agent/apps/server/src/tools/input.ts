@@ -1,10 +1,71 @@
 import { z } from 'zod'
+import type { WaitForResult } from '../browser/browser'
+import {
+  actionExpectSchema,
+  describeActionExpect,
+  withDefaultExpectElement,
+} from './action-expect'
 import { defineTool } from './framework'
 
 const pageParam = z.number().describe('Page ID (from list_pages)')
 const elementParam = z
   .number()
   .describe('Element ID from snapshot (the number in [N])')
+const retriesParam = z
+  .number()
+  .int()
+  .min(0)
+  .max(2)
+  .default(0)
+  .describe('Number of extra action attempts if verification fails')
+const verifiedStateSchema = {
+  verified: z.boolean(),
+  attempts: z.number(),
+  target: z.string(),
+  matchedBy: z.string().optional(),
+  elapsedMs: z.number(),
+  finalUrl: z.string(),
+  finalTitle: z.string(),
+  observedValue: z.union([z.string(), z.boolean(), z.null()]).optional(),
+}
+
+function verificationData(
+  verified: boolean,
+  attempts: number,
+  waitResult: {
+    target: string
+    matchedBy?: string
+    elapsedMs: number
+    finalUrl: string
+    finalTitle: string
+    observedValue?: string | boolean | null
+  },
+): Record<string, unknown> {
+  return {
+    verified,
+    attempts,
+    target: waitResult.target,
+    matchedBy: waitResult.matchedBy,
+    elapsedMs: waitResult.elapsedMs,
+    finalUrl: waitResult.finalUrl,
+    finalTitle: waitResult.finalTitle,
+    observedValue: waitResult.observedValue,
+  }
+}
+
+async function pause(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function emptyWaitResult(target: string, url: string, title: string): WaitForResult {
+  return {
+    matched: false,
+    target,
+    elapsedMs: 0,
+    finalUrl: url,
+    finalTitle: title,
+  }
+}
 
 export const click = defineTool({
   name: 'click',
@@ -228,6 +289,285 @@ export const fill = defineTool({
   },
 })
 
+export const click_and_wait = defineTool({
+  name: 'click_and_wait',
+  description:
+    'Click an element, then wait until a required postcondition is satisfied before reporting success.',
+  input: z.object({
+    page: pageParam,
+    element: elementParam,
+    expect: actionExpectSchema.describe('Postcondition that defines success'),
+    button: z
+      .enum(['left', 'right', 'middle'])
+      .default('left')
+      .describe('Mouse button'),
+    clickCount: z
+      .number()
+      .default(1)
+      .describe('Number of clicks (2 for double-click)'),
+    retries: retriesParam,
+  }),
+  output: z.object({
+    action: z.literal('click_and_wait'),
+    page: z.number(),
+    element: z.number(),
+    button: z.enum(['left', 'right', 'middle']),
+    clickCount: z.number(),
+    mode: z.enum(['pointer', 'synthetic']),
+    ...verifiedStateSchema,
+  }),
+  handler: async (args, ctx, response) => {
+    const retries = args.retries ?? 0
+    const baseline = await ctx.browser.getPageState(args.page)
+    let attempts = 0
+    let mode: 'pointer' | 'synthetic' = 'pointer'
+    let waitResult = emptyWaitResult(
+      describeActionExpect(args.expect),
+      baseline.url,
+      baseline.title,
+    )
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      attempts = attempt + 1
+      const coords = await ctx.browser.click(args.page, args.element, {
+        button: args.button,
+        clickCount: args.clickCount,
+      })
+      mode = coords ? 'pointer' : 'synthetic'
+      waitResult = await ctx.browser.waitFor(args.page, args.expect, {
+        baselineUrl: baseline.url,
+        baselineTitle: baseline.title,
+      })
+      if (waitResult.matched) {
+        const coordText = coords
+          ? ` at (${Math.round(coords.x)}, ${Math.round(coords.y)})`
+          : ''
+        response.text(
+          `Clicked [${args.element}]${coordText} and verified ${waitResult.matchedBy ?? waitResult.target}.`,
+        )
+        response.data({
+          action: 'click_and_wait',
+          page: args.page,
+          element: args.element,
+          button: args.button ?? 'left',
+          clickCount: args.clickCount ?? 1,
+          mode,
+          ...verificationData(true, attempts, waitResult),
+        })
+        response.includeSnapshot(args.page)
+        return
+      }
+      if (attempt < retries) await pause(250)
+    }
+
+    response.data({
+      action: 'click_and_wait',
+      page: args.page,
+      element: args.element,
+      button: args.button ?? 'left',
+      clickCount: args.clickCount ?? 1,
+      mode,
+      ...verificationData(false, attempts, waitResult),
+    })
+    response.error(
+      `Clicked [${args.element}] but did not verify ${waitResult.target} after ${attempts} attempt(s).`,
+    )
+    response.includeSnapshot(args.page)
+  },
+})
+
+export const fill_and_verify = defineTool({
+  name: 'fill_and_verify',
+  description:
+    'Fill an input, then verify the expected page state. Defaults to reading the input value back.',
+  input: z.object({
+    page: pageParam,
+    element: elementParam,
+    text: z.string().describe('Text to type'),
+    clear: z
+      .boolean()
+      .default(true)
+      .describe('Clear existing text before typing'),
+    expect: actionExpectSchema
+      .optional()
+      .describe('Optional postcondition. Defaults to valueEquals for the same element.'),
+    retries: retriesParam,
+    fallbackPolicy: z
+      .enum(['none', 'dom_setter'])
+      .default('dom_setter')
+      .describe('Fallback if keyboard entry did not stick'),
+  }),
+  output: z.object({
+    action: z.literal('fill_and_verify'),
+    page: z.number(),
+    element: z.number(),
+    textLength: z.number(),
+    clear: z.boolean(),
+    mode: z.enum(['keyboard', 'dom_setter']),
+    ...verifiedStateSchema,
+  }),
+  handler: async (args, ctx, response) => {
+    if (!args.expect && args.clear === false) {
+      response.error(
+        'fill_and_verify requires an explicit expect when clear is false.',
+      )
+      return
+    }
+
+    const retries = args.retries ?? 0
+    const fallbackPolicy = args.fallbackPolicy ?? 'dom_setter'
+    const expect = withDefaultExpectElement(
+      args.expect ?? {
+        kind: 'valueEquals',
+        value: args.text,
+      },
+      args.element,
+    )
+    const baseline = await ctx.browser.getPageState(args.page)
+    let attempts = 0
+    let mode: 'keyboard' | 'dom_setter' = 'keyboard'
+    let waitResult = emptyWaitResult(
+      describeActionExpect(expect),
+      baseline.url,
+      baseline.title,
+    )
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      attempts = attempt + 1
+      await ctx.browser.fill(args.page, args.element, args.text, args.clear)
+      waitResult = await ctx.browser.waitFor(args.page, expect, {
+        baselineUrl: baseline.url,
+        baselineTitle: baseline.title,
+      })
+      if (waitResult.matched) {
+        response.text(
+          `Filled [${args.element}] and verified ${waitResult.matchedBy ?? waitResult.target}.`,
+        )
+        response.data({
+          action: 'fill_and_verify',
+          page: args.page,
+          element: args.element,
+          textLength: args.text.length,
+          clear: args.clear ?? true,
+          mode,
+          ...verificationData(true, attempts, waitResult),
+        })
+        response.includeSnapshot(args.page)
+        return
+      }
+
+      if (fallbackPolicy === 'dom_setter') {
+        attempts += 1
+        mode = 'dom_setter'
+        await ctx.browser.setElementValue(args.page, args.element, args.text)
+        waitResult = await ctx.browser.waitFor(args.page, expect, {
+          baselineUrl: baseline.url,
+          baselineTitle: baseline.title,
+        })
+        if (waitResult.matched) {
+          response.text(
+            `Filled [${args.element}] and verified ${waitResult.matchedBy ?? waitResult.target} via DOM setter fallback.`,
+          )
+          response.data({
+            action: 'fill_and_verify',
+            page: args.page,
+            element: args.element,
+            textLength: args.text.length,
+            clear: args.clear ?? true,
+            mode,
+            ...verificationData(true, attempts, waitResult),
+          })
+          response.includeSnapshot(args.page)
+          return
+        }
+      }
+
+      if (attempt < retries) {
+        mode = 'keyboard'
+        await pause(250)
+      }
+    }
+
+    response.data({
+      action: 'fill_and_verify',
+      page: args.page,
+      element: args.element,
+      textLength: args.text.length,
+      clear: args.clear ?? true,
+      mode,
+      ...verificationData(false, attempts, waitResult),
+    })
+    response.error(
+      `Filled [${args.element}] but did not verify ${waitResult.target} after ${attempts} attempt(s).`,
+    )
+    response.includeSnapshot(args.page)
+  },
+})
+
+export const press_key_and_wait = defineTool({
+  name: 'press_key_and_wait',
+  description:
+    'Press a key or key combo, then wait until the expected page state change happens.',
+  input: z.object({
+    page: pageParam,
+    key: z
+      .string()
+      .describe("Key or combo like 'Enter', 'Control+A', 'ArrowDown'"),
+    expect: actionExpectSchema.describe('Postcondition that defines success'),
+    retries: retriesParam,
+  }),
+  output: z.object({
+    action: z.literal('press_key_and_wait'),
+    page: z.number(),
+    key: z.string(),
+    ...verifiedStateSchema,
+  }),
+  handler: async (args, ctx, response) => {
+    const retries = args.retries ?? 0
+    const baseline = await ctx.browser.getPageState(args.page)
+    let attempts = 0
+    let waitResult = emptyWaitResult(
+      describeActionExpect(args.expect),
+      baseline.url,
+      baseline.title,
+    )
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      attempts = attempt + 1
+      await ctx.browser.pressKey(args.page, args.key)
+      waitResult = await ctx.browser.waitFor(args.page, args.expect, {
+        baselineUrl: baseline.url,
+        baselineTitle: baseline.title,
+      })
+      if (waitResult.matched) {
+        response.text(
+          `Pressed ${args.key} and verified ${waitResult.matchedBy ?? waitResult.target}.`,
+        )
+        response.data({
+          action: 'press_key_and_wait',
+          page: args.page,
+          key: args.key,
+          ...verificationData(true, attempts, waitResult),
+        })
+        response.includeSnapshot(args.page)
+        return
+      }
+      if (attempt < retries) await pause(250)
+    }
+
+    response.data({
+      action: 'press_key_and_wait',
+      page: args.page,
+      key: args.key,
+      ...verificationData(false, attempts, waitResult),
+    })
+    response.error(
+      `Pressed ${args.key} but did not verify ${waitResult.target} after ${attempts} attempt(s).`,
+    )
+    response.includeSnapshot(args.page)
+  },
+})
+
 export const press_key = defineTool({
   name: 'press_key',
   description:
@@ -404,6 +744,114 @@ export const check = defineTool({
     await ctx.browser.check(args.page, args.element)
     response.text(`Checked [${args.element}]`)
     response.data({ action: 'check', page: args.page, element: args.element })
+    response.includeSnapshot(args.page)
+  },
+})
+
+export const check_and_verify = defineTool({
+  name: 'check_and_verify',
+  description:
+    'Check a checkbox or radio control, then verify the expected checked state.',
+  input: z.object({
+    page: pageParam,
+    element: elementParam,
+    expect: actionExpectSchema
+      .optional()
+      .describe('Optional postcondition. Defaults to checkedEquals(true).'),
+    retries: retriesParam,
+    fallbackPolicy: z
+      .enum(['none', 'dom_setter'])
+      .default('dom_setter')
+      .describe('Fallback if clicking did not update the control state'),
+  }),
+  output: z.object({
+    action: z.literal('check_and_verify'),
+    page: z.number(),
+    element: z.number(),
+    mode: z.enum(['click', 'dom_setter']),
+    ...verifiedStateSchema,
+  }),
+  handler: async (args, ctx, response) => {
+    const retries = args.retries ?? 0
+    const fallbackPolicy = args.fallbackPolicy ?? 'dom_setter'
+    const expect = withDefaultExpectElement(
+      args.expect ?? {
+        kind: 'checkedEquals',
+        checked: true,
+      },
+      args.element,
+    )
+    const baseline = await ctx.browser.getPageState(args.page)
+    let attempts = 0
+    let mode: 'click' | 'dom_setter' = 'click'
+    let waitResult = emptyWaitResult(
+      describeActionExpect(expect),
+      baseline.url,
+      baseline.title,
+    )
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      attempts = attempt + 1
+      await ctx.browser.check(args.page, args.element)
+      waitResult = await ctx.browser.waitFor(args.page, expect, {
+        baselineUrl: baseline.url,
+        baselineTitle: baseline.title,
+      })
+      if (waitResult.matched) {
+        response.text(
+          `Checked [${args.element}] and verified ${waitResult.matchedBy ?? waitResult.target}.`,
+        )
+        response.data({
+          action: 'check_and_verify',
+          page: args.page,
+          element: args.element,
+          mode,
+          ...verificationData(true, attempts, waitResult),
+        })
+        response.includeSnapshot(args.page)
+        return
+      }
+
+      if (fallbackPolicy === 'dom_setter') {
+        attempts += 1
+        mode = 'dom_setter'
+        await ctx.browser.setCheckedState(args.page, args.element, true)
+        waitResult = await ctx.browser.waitFor(args.page, expect, {
+          baselineUrl: baseline.url,
+          baselineTitle: baseline.title,
+        })
+        if (waitResult.matched) {
+          response.text(
+            `Checked [${args.element}] and verified ${waitResult.matchedBy ?? waitResult.target} via DOM setter fallback.`,
+          )
+          response.data({
+            action: 'check_and_verify',
+            page: args.page,
+            element: args.element,
+            mode,
+            ...verificationData(true, attempts, waitResult),
+          })
+          response.includeSnapshot(args.page)
+          return
+        }
+      }
+
+      if (attempt < retries) {
+        mode = 'click'
+        await pause(250)
+      }
+    }
+
+    response.data({
+      action: 'check_and_verify',
+      page: args.page,
+      element: args.element,
+      mode,
+      ...verificationData(false, attempts, waitResult),
+    })
+    response.error(
+      `Checked [${args.element}] but did not verify ${waitResult.target} after ${attempts} attempt(s).`,
+    )
     response.includeSnapshot(args.page)
   },
 })

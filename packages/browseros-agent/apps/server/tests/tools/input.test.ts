@@ -2,10 +2,14 @@ import { describe, it } from 'bun:test'
 import assert from 'node:assert'
 import {
   check,
+  check_and_verify,
   click,
+  click_and_wait,
   fill,
+  fill_and_verify,
   hover,
   press_key,
+  press_key_and_wait,
   scroll,
   select_option,
   uncheck,
@@ -117,6 +121,33 @@ describe('input tools', () => {
     })
   }, 60_000)
 
+  it('fill_and_verify reads the final value back', async () => {
+    await withBrowser(async ({ execute }) => {
+      const newResult = await execute(new_page, { url: FORM_PAGE })
+      const pageId = pageIdOf(newResult)
+
+      const snap = await execute(take_snapshot, { page: pageId })
+      const inputId = findElementId(textOf(snap), 'Enter name')
+
+      const fillResult = await execute(fill_and_verify, {
+        page: pageId,
+        element: inputId,
+        text: 'Verified Value',
+      })
+      assert.ok(!fillResult.isError, textOf(fillResult))
+      const fillData = structuredOf<{
+        action: string
+        verified: boolean
+        observedValue?: string
+      }>(fillResult)
+      assert.strictEqual(fillData.action, 'fill_and_verify')
+      assert.strictEqual(fillData.verified, true)
+      assert.strictEqual(fillData.observedValue, 'Verified Value')
+
+      await execute(close_page, { page: pageId })
+    })
+  }, 60_000)
+
   it('click triggers a button', async () => {
     await withBrowser(async ({ execute }) => {
       const newResult = await execute(new_page, { url: FORM_PAGE })
@@ -146,6 +177,40 @@ describe('input tools', () => {
         expression: 'document.getElementById("output").textContent',
       })
       assert.strictEqual(textOf(output), 'clicked:Alice')
+
+      await execute(close_page, { page: pageId })
+    })
+  }, 60_000)
+
+  it('click_and_wait verifies follow-up text', async () => {
+    await withBrowser(async ({ execute }) => {
+      const newResult = await execute(new_page, { url: FORM_PAGE })
+      const pageId = pageIdOf(newResult)
+
+      const snap = await execute(take_snapshot, { page: pageId })
+      const snapText = textOf(snap)
+      const inputId = findElementId(snapText, 'Enter name')
+      const btnId = findElementId(snapText, 'Submit')
+
+      await execute(fill, { page: pageId, element: inputId, text: 'Alice' })
+
+      const clickResult = await execute(click_and_wait, {
+        page: pageId,
+        element: btnId,
+        expect: {
+          kind: 'textAppears',
+          text: 'clicked:Alice',
+        },
+      })
+      assert.ok(!clickResult.isError, textOf(clickResult))
+      const clickData = structuredOf<{
+        action: string
+        verified: boolean
+        matchedBy?: string
+      }>(clickResult)
+      assert.strictEqual(clickData.action, 'click_and_wait')
+      assert.strictEqual(clickData.verified, true)
+      assert.ok(clickData.matchedBy?.includes('clicked:Alice'))
 
       await execute(close_page, { page: pageId })
     })
@@ -183,6 +248,32 @@ describe('input tools', () => {
         expression: 'document.getElementById("agree").checked',
       })
       assert.strictEqual(textOf(unchecked), 'false')
+
+      await execute(close_page, { page: pageId })
+    })
+  }, 60_000)
+
+  it('check_and_verify confirms checked state', async () => {
+    await withBrowser(async ({ execute }) => {
+      const newResult = await execute(new_page, { url: FORM_PAGE })
+      const pageId = pageIdOf(newResult)
+
+      const snap = await execute(take_snapshot, { page: pageId })
+      const checkboxId = findElementId(textOf(snap), 'I agree')
+
+      const checkResult = await execute(check_and_verify, {
+        page: pageId,
+        element: checkboxId,
+      })
+      assert.ok(!checkResult.isError, textOf(checkResult))
+      const checkData = structuredOf<{ verified: boolean }>(checkResult)
+      assert.strictEqual(checkData.verified, true)
+
+      const checked = await execute(evaluate_script, {
+        page: pageId,
+        expression: 'document.getElementById("agree").checked',
+      })
+      assert.strictEqual(textOf(checked), 'true')
 
       await execute(close_page, { page: pageId })
     })
@@ -246,6 +337,32 @@ describe('input tools', () => {
         expression: 'document.getElementById("name").value',
       })
       assert.strictEqual(textOf(val), 'hell')
+
+      await execute(close_page, { page: pageId })
+    })
+  }, 60_000)
+
+  it('press_key_and_wait verifies the resulting value', async () => {
+    await withBrowser(async ({ execute }) => {
+      const newResult = await execute(new_page, { url: FORM_PAGE })
+      const pageId = pageIdOf(newResult)
+
+      const snap = await execute(take_snapshot, { page: pageId })
+      const inputId = findElementId(textOf(snap), 'Enter name')
+      await execute(fill, { page: pageId, element: inputId, text: 'hello' })
+
+      const keyResult = await execute(press_key_and_wait, {
+        page: pageId,
+        key: 'Backspace',
+        expect: {
+          kind: 'valueEquals',
+          element: inputId,
+          value: 'hell',
+        },
+      })
+      assert.ok(!keyResult.isError, textOf(keyResult))
+      const keyData = structuredOf<{ verified: boolean }>(keyResult)
+      assert.strictEqual(keyData.verified, true)
 
       await execute(close_page, { page: pageId })
     })

@@ -17,17 +17,21 @@ import {
 } from './history'
 import {
   check,
+  check_and_verify,
   clear,
   click,
+  click_and_wait,
   click_at,
   drag,
   drag_at,
   fill,
+  fill_and_verify,
   focus,
   handle_dialog,
   hover,
   hover_at,
   press_key,
+  press_key_and_wait,
   scroll,
   select_option,
   type_at,
@@ -73,7 +77,7 @@ import {
 } from './windows'
 
 export const registry = createRegistry([
-  // Navigation (8)
+  // Navigation (9)
   get_active_page,
   list_pages,
   navigate_page,
@@ -82,7 +86,7 @@ export const registry = createRegistry([
   show_page,
   move_page,
   close_page,
-  // wait_for, // temporarily disabled
+  wait_for,
 
   // Observation (9)
   take_snapshot,
@@ -95,8 +99,9 @@ export const registry = createRegistry([
   evaluate_script,
   get_console_logs,
 
-  // Input (17)
+  // Input (21)
   click,
+  click_and_wait,
   click_at,
   hover,
   hover_at,
@@ -105,10 +110,13 @@ export const registry = createRegistry([
   focus,
   clear,
   fill,
+  fill_and_verify,
   check,
+  check_and_verify,
   uncheck,
   upload_file,
   press_key,
+  press_key_and_wait,
   drag,
   scroll,
   handle_dialog,

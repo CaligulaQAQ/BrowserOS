@@ -1,5 +1,10 @@
 import type { ProtocolApi } from '@browseros/cdp-protocol/protocol-api'
 import { logger } from '../lib/logger'
+import {
+  actionExpectTimeoutMs,
+  describeActionExpect,
+  type ActionExpect,
+} from '../tools/action-expect'
 import type { CdpBackend, ControllerBackend } from './backends/types'
 import type { BookmarkNode } from './bookmarks'
 import * as bookmarks from './bookmarks'
@@ -59,6 +64,21 @@ export interface WindowInfo {
   isVisible: boolean
   tabCount: number
   activeTabId?: number
+}
+
+export interface PageState {
+  url: string
+  title: string
+}
+
+export interface WaitForResult {
+  matched: boolean
+  target: string
+  matchedBy?: string
+  elapsedMs: number
+  finalUrl: string
+  finalTitle: string
+  observedValue?: string | boolean | null
 }
 
 interface TabInfo {
@@ -362,35 +382,298 @@ export class Browser {
     await this.waitForLoad(session)
   }
 
+  async getPageState(page: number): Promise<PageState> {
+    const session = await this.resolveSession(page)
+    return await this.readPageState(session)
+  }
+
+  private async readPageState(session: ProtocolApi): Promise<PageState> {
+    const [urlResult, titleResult] = await Promise.allSettled([
+      session.Runtime.evaluate({
+        expression: 'location.href',
+        returnByValue: true,
+      }),
+      session.Runtime.evaluate({
+        expression: 'document.title',
+        returnByValue: true,
+      }),
+    ])
+
+    return {
+      url:
+        urlResult.status === 'fulfilled' &&
+        typeof urlResult.value.result?.value === 'string'
+          ? urlResult.value.result.value
+          : '',
+      title:
+        titleResult.status === 'fulfilled' &&
+        typeof titleResult.value.result?.value === 'string'
+          ? titleResult.value.result.value
+          : '',
+    }
+  }
+
+  private async evaluateWaitCondition(
+    session: ProtocolApi,
+    expect: ActionExpect,
+    baseline: PageState,
+  ): Promise<{
+    matched: boolean
+    matchedBy?: string
+    observedValue?: string | boolean | null
+  }> {
+    switch (expect.kind) {
+      case 'selectorAppears': {
+        const result = await session.Runtime.evaluate({
+          expression: `!!document.querySelector(${JSON.stringify(expect.selector)})`,
+          returnByValue: true,
+        })
+        const visible = result.result?.value === true
+        return {
+          matched: visible,
+          matchedBy: visible
+            ? `selector "${expect.selector}" appeared`
+            : undefined,
+          observedValue: visible,
+        }
+      }
+      case 'selectorDisappears': {
+        const result = await session.Runtime.evaluate({
+          expression: `!!document.querySelector(${JSON.stringify(expect.selector)})`,
+          returnByValue: true,
+        })
+        const stillPresent = result.result?.value === true
+        return {
+          matched: !stillPresent,
+          matchedBy: !stillPresent
+            ? `selector "${expect.selector}" disappeared`
+            : undefined,
+          observedValue: stillPresent,
+        }
+      }
+      case 'textAppears': {
+        const result = await session.Runtime.evaluate({
+          expression: `document.body?.innerText?.includes(${JSON.stringify(expect.text)}) ?? false`,
+          returnByValue: true,
+        })
+        const found = result.result?.value === true
+        return {
+          matched: found,
+          matchedBy: found ? `text "${expect.text}" appeared` : undefined,
+          observedValue: found,
+        }
+      }
+      case 'urlChanges': {
+        const current = await this.readPageState(session)
+        const baselineUrl = expect.fromUrl ?? baseline.url
+        const changed = current.url !== '' && current.url !== baselineUrl
+        return {
+          matched: changed,
+          matchedBy: changed ? `URL changed to ${current.url}` : undefined,
+          observedValue: current.url,
+        }
+      }
+      case 'valueEquals': {
+        if (expect.element === undefined) {
+          throw new Error('valueEquals expects an element ID')
+        }
+        let value: string | null = null
+        try {
+          value = await elements.getInputValue(session, expect.element)
+        } catch {
+          value = null
+        }
+        return {
+          matched: value === expect.value,
+          matchedBy:
+            value === expect.value
+              ? `value equals "${expect.value}"`
+              : undefined,
+          observedValue: value,
+        }
+      }
+      case 'checkedEquals': {
+        if (expect.element === undefined) {
+          throw new Error('checkedEquals expects an element ID')
+        }
+        let checked: boolean | null = null
+        try {
+          checked = Boolean(
+            await elements.callOnElement(
+              session,
+              expect.element,
+              'function(){return !!this.checked}',
+            ),
+          )
+        } catch {
+          checked = null
+        }
+        return {
+          matched: checked === expect.checked,
+          matchedBy:
+            checked === expect.checked
+              ? `checked state equals ${expect.checked}`
+              : undefined,
+          observedValue: checked,
+        }
+      }
+      case 'titleChanges': {
+        const current = await this.readPageState(session)
+        const baselineTitle = expect.fromTitle ?? baseline.title
+        const changed = current.title !== '' && current.title !== baselineTitle
+        return {
+          matched: changed,
+          matchedBy: changed ? `title changed to "${current.title}"` : undefined,
+          observedValue: current.title,
+        }
+      }
+      case 'domSettled': {
+        return {
+          matched: await this.waitForDomSettled(
+            session,
+            actionExpectTimeoutMs(expect),
+            expect.stableForMs ?? 500,
+          ),
+          matchedBy: 'DOM settled',
+        }
+      }
+    }
+  }
+
+  private async waitForDomSettled(
+    session: ProtocolApi,
+    timeoutMs: number,
+    stableForMs: number,
+  ): Promise<boolean> {
+    const result = await session.Runtime.evaluate({
+      expression: `(async () => {
+        const target = document.body || document.documentElement;
+        if (!target) return false;
+        return await new Promise((resolve) => {
+          let finished = false;
+          let stableTimer = 0;
+          let timeoutTimer = 0;
+          const cleanup = (value) => {
+            if (finished) return;
+            finished = true;
+            observer.disconnect();
+            clearTimeout(stableTimer);
+            clearTimeout(timeoutTimer);
+            resolve(value);
+          };
+          const armStableTimer = () => {
+            clearTimeout(stableTimer);
+            stableTimer = window.setTimeout(() => cleanup(true), ${stableForMs});
+          };
+          const observer = new MutationObserver(() => {
+            armStableTimer();
+          });
+          observer.observe(target, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+          });
+          timeoutTimer = window.setTimeout(() => cleanup(false), ${timeoutMs});
+          armStableTimer();
+        });
+      })()`,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    return result.result?.value === true
+  }
+
   async waitFor(
     page: number,
-    opts: { text?: string; selector?: string; timeout: number },
-  ): Promise<boolean> {
+    expect: ActionExpect,
+    opts?: { baselineUrl?: string; baselineTitle?: string },
+  ): Promise<WaitForResult> {
     const session = await this.resolveSession(page)
-    const deadline = Date.now() + opts.timeout
-    const interval = 500
-
-    while (Date.now() < deadline) {
-      if (opts.text) {
-        const result = await session.Runtime.evaluate({
-          expression: `document.body?.innerText?.includes(${JSON.stringify(opts.text)}) ?? false`,
-          returnByValue: true,
-        })
-        if (result.result?.value === true) return true
-      }
-
-      if (opts.selector) {
-        const result = await session.Runtime.evaluate({
-          expression: `!!document.querySelector(${JSON.stringify(opts.selector)})`,
-          returnByValue: true,
-        })
-        if (result.result?.value === true) return true
-      }
-
-      await new Promise((r) => setTimeout(r, interval))
+    const target = describeActionExpect(expect)
+    const timeoutMs = actionExpectTimeoutMs(expect)
+    const startedAt = Date.now()
+    const baseline: PageState = {
+      url: opts?.baselineUrl ?? '',
+      title: opts?.baselineTitle ?? '',
     }
 
-    return false
+    if (expect.kind === 'urlChanges' && baseline.url === '') {
+      baseline.url = expect.fromUrl ?? ''
+    }
+    if (expect.kind === 'titleChanges' && baseline.title === '') {
+      baseline.title = expect.fromTitle ?? ''
+    }
+
+    if (
+      (expect.kind === 'urlChanges' && baseline.url === '') ||
+      (expect.kind === 'titleChanges' && baseline.title === '')
+    ) {
+      const current = await this.readPageState(session)
+      if (expect.kind === 'urlChanges' && baseline.url === '') {
+        baseline.url = current.url
+      }
+      if (expect.kind === 'titleChanges' && baseline.title === '') {
+        baseline.title = current.title
+      }
+    }
+
+    if (expect.kind === 'domSettled') {
+      const matched = await this.waitForDomSettled(
+        session,
+        timeoutMs,
+        expect.stableForMs ?? 500,
+      )
+      const finalState = await this.readPageState(session)
+      return {
+        matched,
+        target,
+        matchedBy: matched ? 'DOM settled' : undefined,
+        elapsedMs: Date.now() - startedAt,
+        finalUrl: finalState.url,
+        finalTitle: finalState.title,
+      }
+    }
+
+    const deadline = startedAt + timeoutMs
+    let observedValue: string | boolean | null | undefined
+
+    while (Date.now() < deadline) {
+      try {
+        const evaluation = await this.evaluateWaitCondition(
+          session,
+          expect,
+          baseline,
+        )
+        observedValue = evaluation.observedValue
+        if (evaluation.matched) {
+          const finalState = await this.readPageState(session)
+          return {
+            matched: true,
+            target,
+            matchedBy: evaluation.matchedBy,
+            elapsedMs: Date.now() - startedAt,
+            finalUrl: finalState.url,
+            finalTitle: finalState.title,
+            observedValue,
+          }
+        }
+      } catch {
+        // The page can briefly tear down execution contexts during navigation.
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+
+    const finalState = await this.readPageState(session)
+    return {
+      matched: false,
+      target,
+      elapsedMs: Date.now() - startedAt,
+      finalUrl: finalState.url,
+      finalTitle: finalState.title,
+      observedValue,
+    }
   }
 
   // --- Observation ---
@@ -842,6 +1125,82 @@ export class Browser {
   async pressKey(page: number, key: string): Promise<void> {
     const session = await this.resolveSession(page)
     await keyboard.pressCombo(session, key)
+  }
+
+  async readElementValue(page: number, element: number): Promise<string> {
+    const session = await this.resolveSession(page)
+    return await elements.getInputValue(session, element)
+  }
+
+  async setElementValue(page: number, element: number, value: string): Promise<string> {
+    const session = await this.resolveSession(page)
+    const result = await elements.callOnElement(
+      session,
+      element,
+      `function(nextValue){
+        function findDescriptor(target, key) {
+          var current = target;
+          while (current) {
+            var descriptor = Object.getOwnPropertyDescriptor(current, key);
+            if (descriptor) return descriptor;
+            current = Object.getPrototypeOf(current);
+          }
+          return null;
+        }
+        var descriptor = findDescriptor(this, 'value');
+        if (descriptor && descriptor.set) {
+          descriptor.set.call(this, nextValue);
+        } else {
+          this.value = nextValue;
+        }
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return this.value ?? this.textContent ?? '';
+      }`,
+      [value],
+    )
+    return typeof result === 'string' ? result : ''
+  }
+
+  async isChecked(page: number, element: number): Promise<boolean> {
+    const session = await this.resolveSession(page)
+    return Boolean(
+      await elements.callOnElement(
+        session,
+        element,
+        'function(){return !!this.checked}',
+      ),
+    )
+  }
+
+  async setCheckedState(page: number, element: number, checked: boolean): Promise<boolean> {
+    const session = await this.resolveSession(page)
+    const result = await elements.callOnElement(
+      session,
+      element,
+      `function(nextChecked){
+        function findDescriptor(target, key) {
+          var current = target;
+          while (current) {
+            var descriptor = Object.getOwnPropertyDescriptor(current, key);
+            if (descriptor) return descriptor;
+            current = Object.getPrototypeOf(current);
+          }
+          return null;
+        }
+        var descriptor = findDescriptor(this, 'checked');
+        if (descriptor && descriptor.set) {
+          descriptor.set.call(this, nextChecked);
+        } else {
+          this.checked = nextChecked;
+        }
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return !!this.checked;
+      }`,
+      [checked],
+    )
+    return result === true
   }
 
   async drag(

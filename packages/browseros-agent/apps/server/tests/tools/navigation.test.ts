@@ -14,6 +14,17 @@ import {
 import { close_window, create_window } from '../../src/tools/windows'
 import { withBrowser } from '../__helpers__/with-browser'
 
+const DISAPPEARING_SELECTOR_PAGE = `data:text/html,${encodeURIComponent(`<!DOCTYPE html>
+<html><body>
+  <div id="loading">Loading...</div>
+  <script>
+    setTimeout(function() {
+      var el = document.getElementById('loading');
+      if (el) el.remove();
+    }, 300);
+  </script>
+</body></html>`)}` 
+
 function textOf(result: {
   content: { type: string; text?: string }[]
 }): string {
@@ -104,7 +115,7 @@ describe('navigation tools', () => {
         timeout: 10_000,
       })
       assert.ok(!waitResult.isError, textOf(waitResult))
-      assert.ok(textOf(waitResult).includes('Found'))
+      assert.ok(textOf(waitResult).includes('Satisfied wait condition'))
       const data = structuredOf<{ found: boolean; page: number }>(waitResult)
       assert.strictEqual(data.found, true)
       assert.strictEqual(data.page, pageId)
@@ -125,6 +136,37 @@ describe('navigation tools', () => {
       })
       assert.ok(waitResult.isError, 'Expected timeout error')
       assert.ok(textOf(waitResult).includes('Timed out'))
+
+      await execute(close_page, { page: pageId })
+    })
+  }, 60_000)
+
+  it('wait_for supports structured postconditions', async () => {
+    await withBrowser(async ({ execute }) => {
+      const newResult = await execute(new_page, {
+        url: DISAPPEARING_SELECTOR_PAGE,
+      })
+      const pageId = structuredOf<{ pageId: number }>(newResult).pageId
+
+      const waitResult = await execute(wait_for, {
+        page: pageId,
+        expect: {
+          kind: 'selectorDisappears',
+          selector: '#loading',
+          timeoutMs: 5_000,
+        },
+      })
+      assert.ok(!waitResult.isError, textOf(waitResult))
+      const data = structuredOf<{
+        found: boolean
+        matchedBy?: string
+        elapsedMs: number
+        finalUrl: string
+      }>(waitResult)
+      assert.strictEqual(data.found, true)
+      assert.ok(data.matchedBy?.includes('#loading'))
+      assert.ok(data.elapsedMs >= 0)
+      assert.ok(data.finalUrl.startsWith('data:text/html'))
 
       await execute(close_page, { page: pageId })
     })
