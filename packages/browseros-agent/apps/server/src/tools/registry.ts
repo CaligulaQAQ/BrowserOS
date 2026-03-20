@@ -7,6 +7,7 @@ import {
   update_bookmark,
 } from './bookmarks'
 import { browseros_info } from './browseros-info'
+import { detect_captcha, solve_captcha, solve_geetest_slider } from './captcha'
 import { get_console_logs } from './console'
 import { get_dom, search_dom } from './dom'
 import {
@@ -154,6 +155,11 @@ export const registry = createRegistry([
   update_tab_group,
   ungroup_tabs,
   close_tab_group,
+
+  // Captcha (3)
+  detect_captcha,
+  solve_captcha,
+  solve_geetest_slider,
 
   // Info (1)
   browseros_info,

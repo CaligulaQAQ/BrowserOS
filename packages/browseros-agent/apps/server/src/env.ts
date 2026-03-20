@@ -14,11 +14,15 @@
  * For runtime-only env vars (like BROWSEROS_CDP_PORT), use process.env directly.
  */
 
+const DEFAULT_BROWSEROS_CONFIG_URL =
+  'https://llm.browseros.com/api/browseros-server/config'
+
 export const INLINED_ENV = {
   SENTRY_DSN: process.env.SENTRY_DSN,
   CODEGEN_SERVICE_URL: process.env.CODEGEN_SERVICE_URL,
   POSTHOG_API_KEY: process.env.POSTHOG_API_KEY,
-  BROWSEROS_CONFIG_URL: process.env.BROWSEROS_CONFIG_URL,
+  BROWSEROS_CONFIG_URL:
+    process.env.BROWSEROS_CONFIG_URL ?? DEFAULT_BROWSEROS_CONFIG_URL,
   SKILLS_CATALOG_URL: process.env.SKILLS_CATALOG_URL,
 } as const
 

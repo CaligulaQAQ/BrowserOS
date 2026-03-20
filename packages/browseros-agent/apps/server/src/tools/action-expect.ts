@@ -12,6 +12,12 @@ export const actionExpectSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('selectorAppears'),
     selector: z.string().describe('CSS selector that must appear'),
+    visible: z
+      .boolean()
+      .optional()
+      .describe(
+        'If true or omitted (default), element must also be visible (non-zero size, not display:none)',
+      ),
     timeoutMs: timeoutMsParam,
   }),
   z.object({
@@ -22,6 +28,16 @@ export const actionExpectSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('textAppears'),
     text: z.string().describe('Visible page text that must appear'),
+    exact: z
+      .boolean()
+      .optional()
+      .describe(
+        'If true, match as a whole word (word-boundary matching) to avoid partial matches',
+      ),
+    selector: z
+      .string()
+      .optional()
+      .describe('Optional CSS selector to scope the text search within'),
     timeoutMs: timeoutMsParam,
   }),
   z.object({
@@ -69,6 +85,19 @@ export const actionExpectSchema = z.discriminatedUnion('kind', [
       .optional()
       .describe('How long the DOM must remain unchanged before succeeding'),
   }),
+  z.object({
+    kind: z.literal('networkIdle'),
+    timeoutMs: timeoutMsParam,
+    idleForMs: z
+      .number()
+      .int()
+      .min(100)
+      .max(10_000)
+      .optional()
+      .describe(
+        'How long the network must be idle (no in-flight requests) before succeeding. Defaults to 500ms.',
+      ),
+  }),
 ])
 
 export type ActionExpect = z.infer<typeof actionExpectSchema>
@@ -76,11 +105,14 @@ export type ActionExpect = z.infer<typeof actionExpectSchema>
 export function describeActionExpect(expect: ActionExpect): string {
   switch (expect.kind) {
     case 'selectorAppears':
-      return `selector "${expect.selector}" appears`
+      return `selector "${expect.selector}" appears${expect.visible === false ? '' : ' (visible)'}`
     case 'selectorDisappears':
       return `selector "${expect.selector}" disappears`
-    case 'textAppears':
-      return `text "${expect.text}" appears`
+    case 'textAppears': {
+      const scope = expect.selector ? ` within "${expect.selector}"` : ''
+      const mode = expect.exact ? ' (exact)' : ''
+      return `text "${expect.text}" appears${scope}${mode}`
+    }
     case 'urlChanges':
       return expect.fromUrl
         ? `URL changes from "${expect.fromUrl}"`
@@ -95,6 +127,8 @@ export function describeActionExpect(expect: ActionExpect): string {
         : 'title changes'
     case 'domSettled':
       return 'DOM settles'
+    case 'networkIdle':
+      return `network idle for ${expect.idleForMs ?? 500}ms`
   }
 }
 

@@ -57,7 +57,11 @@ async function pause(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function emptyWaitResult(target: string, url: string, title: string): WaitForResult {
+function emptyWaitResult(
+  target: string,
+  url: string,
+  title: string,
+): WaitForResult {
   return {
     matched: false,
     target,
@@ -90,10 +94,19 @@ export const click = defineTool({
     clickCount: z.number(),
   }),
   handler: async (args, ctx, response) => {
-    const coords = await ctx.browser.click(args.page, args.element, {
-      button: args.button,
-      clickCount: args.clickCount,
-    })
+    let coords: { x: number; y: number } | undefined
+    try {
+      coords = await ctx.browser.click(args.page, args.element, {
+        button: args.button,
+        clickCount: args.clickCount,
+      })
+    } catch {
+      response.error(
+        `Element [${args.element}] is no longer in the DOM. The page may have changed — take a new snapshot.`,
+      )
+      response.includeSnapshot(args.page)
+      return
+    }
     const coordText = coords
       ? ` at (${Math.round(coords.x)}, ${Math.round(coords.y)})`
       : ''
@@ -329,10 +342,24 @@ export const click_and_wait = defineTool({
 
     for (let attempt = 0; attempt <= retries; attempt++) {
       attempts = attempt + 1
-      const coords = await ctx.browser.click(args.page, args.element, {
-        button: args.button,
-        clickCount: args.clickCount,
-      })
+      let coords: { x: number; y: number } | undefined
+      try {
+        coords = await ctx.browser.click(args.page, args.element, {
+          button: args.button,
+          clickCount: args.clickCount,
+        })
+      } catch {
+        // Element may have been removed from DOM (stale snapshot)
+        if (attempt < retries) {
+          await pause(250)
+          continue
+        }
+        response.error(
+          `Element [${args.element}] is no longer in the DOM. Take a new snapshot and retry.`,
+        )
+        response.includeSnapshot(args.page)
+        return
+      }
       mode = coords ? 'pointer' : 'synthetic'
       waitResult = await ctx.browser.waitFor(args.page, args.expect, {
         baselineUrl: baseline.url,
@@ -390,7 +417,9 @@ export const fill_and_verify = defineTool({
       .describe('Clear existing text before typing'),
     expect: actionExpectSchema
       .optional()
-      .describe('Optional postcondition. Defaults to valueEquals for the same element.'),
+      .describe(
+        'Optional postcondition. Defaults to valueEquals for the same element.',
+      ),
     retries: retriesParam,
     fallbackPolicy: z
       .enum(['none', 'dom_setter'])
@@ -406,6 +435,7 @@ export const fill_and_verify = defineTool({
     mode: z.enum(['keyboard', 'dom_setter']),
     ...verifiedStateSchema,
   }),
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: fill_and_verify has keyboard + dom_setter fallback with retry logic
   handler: async (args, ctx, response) => {
     if (!args.expect && args.clear === false) {
       response.error(
@@ -434,7 +464,20 @@ export const fill_and_verify = defineTool({
 
     for (let attempt = 0; attempt <= retries; attempt++) {
       attempts = attempt + 1
-      await ctx.browser.fill(args.page, args.element, args.text, args.clear)
+      try {
+        await ctx.browser.fill(args.page, args.element, args.text, args.clear)
+      } catch {
+        // Element may have been removed from DOM (stale snapshot)
+        if (attempt < retries) {
+          await pause(250)
+          continue
+        }
+        response.error(
+          `Element [${args.element}] is no longer in the DOM. Take a new snapshot and retry.`,
+        )
+        response.includeSnapshot(args.page)
+        return
+      }
       waitResult = await ctx.browser.waitFor(args.page, expect, {
         baselineUrl: baseline.url,
         baselineTitle: baseline.title,
@@ -459,7 +502,17 @@ export const fill_and_verify = defineTool({
       if (fallbackPolicy === 'dom_setter') {
         attempts += 1
         mode = 'dom_setter'
-        await ctx.browser.setElementValue(args.page, args.element, args.text)
+        try {
+          await ctx.browser.setElementValue(args.page, args.element, args.text)
+        } catch {
+          // Element stale for DOM setter too — skip to next retry
+          if (attempt < retries) {
+            mode = 'keyboard'
+            await pause(250)
+            continue
+          }
+          break
+        }
         waitResult = await ctx.browser.waitFor(args.page, expect, {
           baselineUrl: baseline.url,
           baselineTitle: baseline.title,

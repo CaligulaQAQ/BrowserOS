@@ -1,13 +1,14 @@
 import type { ProtocolApi } from '@browseros/cdp-protocol/protocol-api'
 import { logger } from '../lib/logger'
 import {
+  type ActionExpect,
   actionExpectTimeoutMs,
   describeActionExpect,
-  type ActionExpect,
 } from '../tools/action-expect'
 import type { CdpBackend, ControllerBackend } from './backends/types'
 import type { BookmarkNode } from './bookmarks'
 import * as bookmarks from './bookmarks'
+import * as captcha from './captcha'
 import {
   ConsoleCollector,
   type GetConsoleLogsOptions,
@@ -19,6 +20,7 @@ import {
 } from './content-markdown'
 import { type DomSearchResult, parseNodeAttributes } from './dom'
 import * as elements from './elements'
+import * as geetestSolver from './geetest-solver'
 import type { HistoryEntry } from './history'
 import * as history from './history'
 import * as keyboard from './keyboard'
@@ -413,6 +415,7 @@ export class Browser {
     }
   }
 
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: switch over many expect kinds is inherently complex
   private async evaluateWaitCondition(
     session: ProtocolApi,
     expect: ActionExpect,
@@ -424,8 +427,19 @@ export class Browser {
   }> {
     switch (expect.kind) {
       case 'selectorAppears': {
+        const checkVisible = expect.visible !== false // default true when undefined
+        const expression = checkVisible
+          ? `(function() {
+              var el = document.querySelector(${JSON.stringify(expect.selector)});
+              if (!el) return false;
+              var style = getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden') return false;
+              var rect = el.getBoundingClientRect();
+              return rect.width > 0 && rect.height > 0;
+            })()`
+          : `!!document.querySelector(${JSON.stringify(expect.selector)})`
         const result = await session.Runtime.evaluate({
-          expression: `!!document.querySelector(${JSON.stringify(expect.selector)})`,
+          expression,
           returnByValue: true,
         })
         const visible = result.result?.value === true
@@ -452,8 +466,23 @@ export class Browser {
         }
       }
       case 'textAppears': {
+        const scope = expect.selector
+          ? `document.querySelector(${JSON.stringify(expect.selector)})`
+          : `document.body`
+        const matchExpr =
+          expect.exact === true
+            ? `(function() {
+              var el = ${scope};
+              if (!el) return false;
+              var text = el.innerText || '';
+              var target = ${JSON.stringify(expect.text)};
+              var escaped = target.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+              var re = new RegExp('(?:^|\\\\b|\\\\s)' + escaped + '(?:\\\\b|\\\\s|$)');
+              return re.test(text);
+            })()`
+            : `(${scope}?.innerText?.includes(${JSON.stringify(expect.text)})) ?? false`
         const result = await session.Runtime.evaluate({
-          expression: `document.body?.innerText?.includes(${JSON.stringify(expect.text)}) ?? false`,
+          expression: matchExpr,
           returnByValue: true,
         })
         const found = result.result?.value === true
@@ -523,7 +552,9 @@ export class Browser {
         const changed = current.title !== '' && current.title !== baselineTitle
         return {
           matched: changed,
-          matchedBy: changed ? `title changed to "${current.title}"` : undefined,
+          matchedBy: changed
+            ? `title changed to "${current.title}"`
+            : undefined,
           observedValue: current.title,
         }
       }
@@ -537,7 +568,73 @@ export class Browser {
           matchedBy: 'DOM settled',
         }
       }
+      case 'networkIdle': {
+        return {
+          matched: await this.waitForNetworkIdle(
+            session,
+            actionExpectTimeoutMs(expect),
+            expect.idleForMs ?? 500,
+          ),
+          matchedBy: 'network idle',
+        }
+      }
     }
+  }
+
+  private async waitForNetworkIdle(
+    session: ProtocolApi,
+    timeoutMs: number,
+    idleForMs: number,
+  ): Promise<boolean> {
+    const result = await session.Runtime.evaluate({
+      expression: `(async () => {
+        return await new Promise((resolve) => {
+          var inflight = 0;
+          var finished = false;
+          var idleTimer = 0;
+          var timeoutTimer = 0;
+          var origFetch = window.fetch;
+          var origXhrOpen = XMLHttpRequest.prototype.open;
+          var origXhrSend = XMLHttpRequest.prototype.send;
+          function cleanup(value) {
+            if (finished) return;
+            finished = true;
+            clearTimeout(idleTimer);
+            clearTimeout(timeoutTimer);
+            window.fetch = origFetch;
+            XMLHttpRequest.prototype.open = origXhrOpen;
+            XMLHttpRequest.prototype.send = origXhrSend;
+            resolve(value);
+          }
+          function onRequestEnd() {
+            inflight = Math.max(0, inflight - 1);
+            if (inflight === 0) armIdleTimer();
+          }
+          function armIdleTimer() {
+            clearTimeout(idleTimer);
+            idleTimer = window.setTimeout(function() { cleanup(true); }, ${idleForMs});
+          }
+          // Intercept fetch
+          window.fetch = function() {
+            inflight++;
+            clearTimeout(idleTimer);
+            return origFetch.apply(this, arguments).finally(onRequestEnd);
+          };
+          // Intercept XHR
+          XMLHttpRequest.prototype.send = function() {
+            inflight++;
+            clearTimeout(idleTimer);
+            this.addEventListener('loadend', onRequestEnd);
+            return origXhrSend.apply(this, arguments);
+          };
+          timeoutTimer = window.setTimeout(function() { cleanup(false); }, ${timeoutMs});
+          if (inflight === 0) armIdleTimer();
+        });
+      })()`,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    return result.result?.value === true
   }
 
   private async waitForDomSettled(
@@ -584,6 +681,7 @@ export class Browser {
     return result.result?.value === true
   }
 
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: handles many expect kinds with baseline resolution
   async waitFor(
     page: number,
     expect: ActionExpect,
@@ -618,6 +716,7 @@ export class Browser {
       }
     }
 
+    // domSettled and networkIdle are event-driven, handle them separately
     if (expect.kind === 'domSettled') {
       const matched = await this.waitForDomSettled(
         session,
@@ -635,8 +734,27 @@ export class Browser {
       }
     }
 
+    if (expect.kind === 'networkIdle') {
+      const matched = await this.waitForNetworkIdle(
+        session,
+        timeoutMs,
+        expect.idleForMs ?? 500,
+      )
+      const finalState = await this.readPageState(session)
+      return {
+        matched,
+        target,
+        matchedBy: matched ? 'network idle' : undefined,
+        elapsedMs: Date.now() - startedAt,
+        finalUrl: finalState.url,
+        finalTitle: finalState.title,
+      }
+    }
+
     const deadline = startedAt + timeoutMs
     let observedValue: string | boolean | null | undefined
+    // Exponential backoff: start fast (50ms) to catch quick changes, ramp up to 200ms
+    let pollInterval = 50
 
     while (Date.now() < deadline) {
       try {
@@ -662,7 +780,8 @@ export class Browser {
         // The page can briefly tear down execution contexts during navigation.
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 200))
+      await new Promise((resolve) => setTimeout(resolve, pollInterval))
+      pollInterval = Math.min(pollInterval * 1.5, 200)
     }
 
     const finalState = await this.readPageState(session)
@@ -690,27 +809,40 @@ export class Browser {
 
     const lines = snapshot.buildInteractiveTree(nodes)
 
+    // Filter out invisible elements by checking visibility via CDP
+    const filteredLines: string[] = []
+    for (const line of lines) {
+      const match = line.match(/^\[(\d+)\]/)
+      if (match) {
+        const nodeId = Number(match[1])
+        const visible = await snapshot.checkElementVisibility(session, nodeId)
+        if (visible) filteredLines.push(line)
+      } else {
+        filteredLines.push(line)
+      }
+    }
+
     try {
       const cursorElements =
         await snapshot.findCursorInteractiveElements(session)
 
       if (cursorElements.length > 0) {
         const includedIds = new Set<number>()
-        for (const line of lines) {
+        for (const line of filteredLines) {
           const match = line.match(/^\[(\d+)\]/)
           if (match) includedIds.add(Number(match[1]))
         }
 
         for (const el of cursorElements) {
           if (includedIds.has(el.backendNodeId)) continue
-          lines.push(`[${el.backendNodeId}] clickable "${el.text}"`)
+          filteredLines.push(`[${el.backendNodeId}] clickable "${el.text}"`)
         }
       }
     } catch {
       // cursor detection is best-effort; AX tree results are still returned
     }
 
-    return lines.join('\n')
+    return filteredLines.join('\n')
   }
 
   async getPageLinks(
@@ -996,7 +1128,34 @@ export class Browser {
     await elements.scrollIntoView(session, element)
 
     try {
-      const { x, y } = await elements.getElementCenter(session, element)
+      const center = await elements.getElementCenter(session, element)
+
+      // Check if center is occluded; if so, try to find an unoccluded point
+      const hitCheck = await elements.isElementAtPoint(
+        session,
+        element,
+        center.x,
+        center.y,
+      )
+
+      let { x, y } = center
+      if (!hitCheck.hit) {
+        logger.debug(
+          `Element ${element} center occluded by <${hitCheck.tagName}>, searching for clickable point`,
+        )
+        const alt = await elements.findClickablePoint(session, element)
+        if (alt) {
+          x = alt.x
+          y = alt.y
+        } else {
+          logger.debug(
+            `No unoccluded point found for element=${element}, falling back to JS click`,
+          )
+          await elements.jsClick(session, element)
+          return undefined
+        }
+      }
+
       await mouse.dispatchClick(
         session,
         x,
@@ -1085,7 +1244,24 @@ export class Browser {
     // DOM.focus() is unreliable for shadow DOM, iframes, and custom components.
     let coords: { x: number; y: number } | undefined
     try {
-      const { x, y } = await elements.getElementCenter(session, element)
+      const center = await elements.getElementCenter(session, element)
+
+      // Check occlusion and find a clickable point if center is blocked
+      const hitCheck = await elements.isElementAtPoint(
+        session,
+        element,
+        center.x,
+        center.y,
+      )
+      let { x, y } = center
+      if (!hitCheck.hit) {
+        const alt = await elements.findClickablePoint(session, element)
+        if (alt) {
+          x = alt.x
+          y = alt.y
+        }
+      }
+
       await mouse.dispatchClick(session, x, y, 'left', 1, 0)
       coords = { x, y }
     } catch {
@@ -1125,7 +1301,11 @@ export class Browser {
     return await elements.getInputValue(session, element)
   }
 
-  async setElementValue(page: number, element: number, value: string): Promise<string> {
+  async setElementValue(
+    page: number,
+    element: number,
+    value: string,
+  ): Promise<string> {
     const session = await this.resolveSession(page)
     const result = await elements.callOnElement(
       session,
@@ -1166,7 +1346,11 @@ export class Browser {
     )
   }
 
-  async setCheckedState(page: number, element: number, checked: boolean): Promise<boolean> {
+  async setCheckedState(
+    page: number,
+    element: number,
+    checked: boolean,
+  ): Promise<boolean> {
     const session = await this.resolveSession(page)
     const result = await elements.callOnElement(
       session,
@@ -1231,13 +1415,15 @@ export class Browser {
     element?: number,
   ): Promise<void> {
     const session = await this.resolveSession(page)
-    const pixels = amount * 120
-    const deltaX =
-      direction === 'left' ? -pixels : direction === 'right' ? pixels : 0
-    const deltaY =
-      direction === 'up' ? -pixels : direction === 'down' ? pixels : 0
 
-    if (deltaX === 0 && deltaY === 0) return
+    if (
+      (direction !== 'left' &&
+        direction !== 'right' &&
+        direction !== 'up' &&
+        direction !== 'down') ||
+      amount === 0
+    )
+      return
 
     let x: number
     let y: number
@@ -1251,25 +1437,48 @@ export class Browser {
       y = metrics.layoutViewport.clientHeight / 2
     }
 
+    // Scroll step-by-step (1 tick = 120px) with a short pause between steps
+    // so lazy-loaded content has time to render
+    const stepPixels = 120
+    const stepDeltaX =
+      direction === 'left'
+        ? -stepPixels
+        : direction === 'right'
+          ? stepPixels
+          : 0
+    const stepDeltaY =
+      direction === 'up' ? -stepPixels : direction === 'down' ? stepPixels : 0
+
     const beforeWindowPosition =
       element === undefined
         ? await this.getWindowScrollPosition(session)
         : undefined
 
-    await mouse.dispatchScroll(session, x, y, deltaX, deltaY)
+    for (let i = 0; i < amount; i++) {
+      await mouse.dispatchScroll(session, x, y, stepDeltaX, stepDeltaY)
+      // Pause between steps to let content load; skip pause on last step
+      if (i < amount - 1) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+    }
+
+    // Wait for any triggered lazy-load rendering to settle
+    await new Promise((r) => setTimeout(r, 150))
 
     if (beforeWindowPosition === undefined) return
 
+    const totalDeltaX = stepDeltaX * amount
+    const totalDeltaY = stepDeltaY * amount
     const afterWindowPosition = await this.getWindowScrollPosition(session)
     const moved = this.didScrollInExpectedDirection(
       beforeWindowPosition,
       afterWindowPosition,
-      deltaX,
-      deltaY,
+      totalDeltaX,
+      totalDeltaY,
     )
     if (moved) return
 
-    await this.fallbackWindowScroll(session, deltaX, deltaY)
+    await this.fallbackWindowScroll(session, totalDeltaX, totalDeltaY)
   }
 
   private async getWindowScrollPosition(
@@ -1386,6 +1595,30 @@ export class Browser {
   ): Promise<void> {
     const session = await this.resolveSession(page)
     await session.DOM.setFileInputFiles({ files, backendNodeId: element })
+  }
+
+  // --- Captcha ---
+
+  async detectCaptcha(page: number): Promise<captcha.DetectResult> {
+    const session = await this.resolveSession(page)
+    const state = await this.readPageState(session)
+    return captcha.detectCaptcha(session, state.url)
+  }
+
+  async injectCaptchaToken(
+    page: number,
+    type: captcha.CaptchaTypeParam,
+    token: string,
+  ): Promise<boolean> {
+    const session = await this.resolveSession(page)
+    return captcha.injectCaptchaToken(session, type, token)
+  }
+
+  async solveGeeTestSlider(
+    page: number,
+  ): Promise<geetestSolver.SliderSolveResult> {
+    const session = await this.resolveSession(page)
+    return geetestSolver.solveGeeTestSlider(session)
   }
 
   // --- File operations ---

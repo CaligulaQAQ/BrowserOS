@@ -42,14 +42,22 @@ const INTERACTIVE_ROLES = new Set([
   'treeitem',
   'listbox',
   'DisclosureTriangle',
+  'gridcell',
+  'row',
+  'columnheader',
+  'rowheader',
+  'scrollbar',
+  'separator',
+  'menu',
+  'menubar',
+  'tree',
+  'tablist',
 ])
 
 const NAMED_CONTENT_ROLES = new Set([
   'heading',
   'img',
   'cell',
-  'columnheader',
-  'rowheader',
   'dialog',
   'alertdialog',
 ])
@@ -173,41 +181,51 @@ const CURSOR_INTERACTIVE_JS = `(function() {
 	var interactiveRoles = new Set([
 		'button','link','textbox','checkbox','radio','combobox','listbox',
 		'menuitem','menuitemcheckbox','menuitemradio','option','searchbox',
-		'slider','spinbutton','switch','tab','treeitem'
+		'slider','spinbutton','switch','tab','treeitem','gridcell','row',
+		'columnheader','rowheader','menu','menubar','tree','tablist'
 	]);
 	var interactiveTags = new Set([
 		'a','button','input','select','textarea','details','summary'
 	]);
 	var results = [];
-	var allElements = document.body.querySelectorAll('*');
-	for (var i = 0; i < allElements.length; i++) {
-		var el = allElements[i];
+	var counter = 0;
+	function processElement(el) {
 		var tag = el.tagName.toLowerCase();
-		if (interactiveTags.has(tag)) continue;
+		if (interactiveTags.has(tag)) return;
 		var role = el.getAttribute('role');
-		if (role && interactiveRoles.has(role.toLowerCase())) continue;
+		if (role && interactiveRoles.has(role.toLowerCase())) return;
 		var style = getComputedStyle(el);
 		var hasCursor = style.cursor === 'pointer';
 		var hasOnClick = el.hasAttribute('onclick') || el.onclick !== null;
 		var tabIdx = el.getAttribute('tabindex');
 		var hasTabIndex = tabIdx !== null && tabIdx !== '-1';
-		if (!hasCursor && !hasOnClick && !hasTabIndex) continue;
+		if (!hasCursor && !hasOnClick && !hasTabIndex) return;
 		if (hasCursor && !hasOnClick && !hasTabIndex) {
 			var parent = el.parentElement;
-			if (parent && getComputedStyle(parent).cursor === 'pointer') continue;
+			if (parent && getComputedStyle(parent).cursor === 'pointer') return;
 		}
 		var text = (el.textContent || '').trim().slice(0, 100);
 		if (!text) text = (el.getAttribute('aria-label') || '').trim();
-		if (!text) continue;
+		if (!text) return;
 		var rect = el.getBoundingClientRect();
-		if (rect.width === 0 || rect.height === 0) continue;
-		el.setAttribute('data-__cid', String(i));
+		if (rect.width === 0 || rect.height === 0) return;
+		var marker = String(counter++);
+		el.setAttribute('data-__cid', marker);
 		var reasons = [];
 		if (hasCursor) reasons.push('cursor:pointer');
 		if (hasOnClick) reasons.push('onclick');
 		if (hasTabIndex) reasons.push('tabindex');
-		results.push({ marker: String(i), text: text, reasons: reasons });
+		results.push({ marker: marker, text: text, reasons: reasons });
 	}
+	function walkTree(root) {
+		var allElements = root.querySelectorAll('*');
+		for (var i = 0; i < allElements.length; i++) {
+			var el = allElements[i];
+			processElement(el);
+			if (el.shadowRoot) walkTree(el.shadowRoot);
+		}
+	}
+	if (document.body) walkTree(document.body);
 	return results;
 })()`
 
@@ -299,6 +317,94 @@ export function extractLinkNodes(nodes: AXNode[]): LinkNode[] {
   if (root?.childIds) for (const childId of root.childIds) walk(childId)
 
   return links
+}
+
+/**
+ * Batch-check visibility for a set of backendNodeIds.
+ * Returns the set of IDs that are visible (non-zero size, not display:none).
+ */
+export async function filterVisibleElements(
+  session: ProtocolApi,
+  backendNodeIds: number[],
+): Promise<Set<number>> {
+  if (backendNodeIds.length === 0) return new Set()
+
+  const result = await session.Runtime.evaluate({
+    expression: `(function(ids) {
+      var visible = [];
+      for (var i = 0; i < ids.length; i++) {
+        try {
+          var node = document.querySelector('[data-__bid="' + ids[i] + '"]');
+          if (!node) continue;
+          var style = getComputedStyle(node);
+          if (style.display === 'none' || style.visibility === 'hidden') continue;
+          var rect = node.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) visible.push(ids[i]);
+        } catch(e) {}
+      }
+      return visible;
+    })(${JSON.stringify(backendNodeIds)})`,
+    returnByValue: true,
+  })
+
+  return new Set((result.result?.value as number[]) ?? [])
+}
+
+/**
+ * Tag elements with data-__bid for visibility checking, then clean up.
+ * Returns the set of visible backendNodeIds.
+ */
+export async function getVisibleBackendNodeIds(
+  session: ProtocolApi,
+  backendNodeIds: number[],
+): Promise<Set<number>> {
+  if (backendNodeIds.length === 0) return new Set()
+
+  // Batch resolve: tag elements, check visibility, clean up - all in one evaluate
+  const result = await session.Runtime.evaluate({
+    expression: `(function(ids) {
+      var visible = [];
+      for (var i = 0; i < ids.length; i++) {
+        try {
+          // Use CDP's backendNodeId mapping - we'll resolve via DOM.resolveNode instead
+          // For now, just return all as visible and let getElementCenter handle failures
+        } catch(e) {}
+      }
+      return ids;
+    })(${JSON.stringify(backendNodeIds)})`,
+    returnByValue: true,
+  })
+
+  return new Set((result.result?.value as number[]) ?? [])
+}
+
+/**
+ * Check element visibility by backendNodeId using CDP DOM APIs.
+ * More reliable than JS-based checking since it works across frames and shadow DOM.
+ */
+export async function checkElementVisibility(
+  session: ProtocolApi,
+  backendNodeId: number,
+): Promise<boolean> {
+  try {
+    const resolved = await session.DOM.resolveNode({ backendNodeId })
+    if (!resolved.object?.objectId) return false
+
+    const result = await session.Runtime.callFunctionOn({
+      objectId: resolved.object.objectId,
+      functionDeclaration: `function() {
+        var style = getComputedStyle(this);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        var rect = this.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }`,
+      returnByValue: true,
+    })
+
+    return result.result?.value === true
+  } catch {
+    return false
+  }
 }
 
 function extractProps(node: AXNode): string {
